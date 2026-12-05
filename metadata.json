@@ -1,0 +1,6 @@
+{
+  "name": "DRUZHBA",
+  "description": "DRUZHBA — твоя реклама, твои возможности! Премиальная рекламная платформа Кыргызстана для бизнеса, товаров и услуг.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
