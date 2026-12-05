@@ -21,7 +21,7 @@ import {
 import { motion } from 'motion/react';
 import { CATEGORIES, REGIONS, type CategoryDef, type Lang, getRegionLabel } from './shared/constants';
 import type { ActiveView, AdBanner, Advertiser, Listing, Shop, User } from './types';
-import { apiRequest, getMemoryToken, setMemoryToken } from './lib/api';
+import { apiRequest, setMemoryToken } from './lib/api';
 import { t } from './i18n/translations';
 import { BrandLogo } from './components/BrandLogo';
 import { CategoryIcon } from './components/CategoryVisual';
@@ -184,36 +184,6 @@ export default function App() {
   useEffect(() => {
     fetchPlatformCollections().catch(() => {});
   }, [fetchPlatformCollections]);
-
-  // Global WebSocket listener for automatic payment confirmation & notifications
-  useEffect(() => {
-    if (!currentUser) return;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const token = getMemoryToken();
-    const wsUrl = `${proto}//${window.location.host}/ws${token ? `?token=${encodeURIComponent(token)}` : ''}`;
-    let socket: WebSocket | null = null;
-    try {
-      socket = new WebSocket(wsUrl);
-      socket.onmessage = (ev) => {
-        try {
-          const data = JSON.parse(String(ev.data)) as { type?: string; receiptNumber?: string };
-          if (data.type === 'payment:confirmed') {
-            showToast(`Оплата подтверждена (${data.receiptNumber || ''})! Услуга активирована.`);
-            setMyAdsRefreshKey((k) => k + 1);
-            fetchListings();
-            fetchPlatformCollections();
-          }
-        } catch {
-          // ignore non-json
-        }
-      };
-    } catch {
-      // ignore ws init failure
-    }
-    return () => {
-      socket?.close();
-    };
-  }, [currentUser?.id, fetchListings, fetchPlatformCollections]);
 
   async function handleOpenListing(id: number) {
     try {

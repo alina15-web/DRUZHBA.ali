@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { MessageCircle, Send } from 'lucide-react';
 import type { Lang } from '../shared/constants';
 import type { ChatMessage, Conversation, User } from '../types';
-import { apiRequest, formatPrice, getMemoryToken } from '../lib/api';
+import { apiRequest, formatPrice } from '../lib/api';
 import { t } from '../i18n/translations';
 
 interface ChatViewProps {
@@ -55,37 +55,24 @@ export const ChatView: React.FC<ChatViewProps> = ({
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages]);
 
-  // Real-time WebSocket connection for instant chat delivery
+  // Poll for new messages (hosted on serverless functions, so no WebSocket)
   useEffect(() => {
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const token = getMemoryToken();
-    const wsUrl = `${protocol}//${window.location.host}/ws${token ? `?token=${encodeURIComponent(token)}` : ''}`;
-    const socket = new WebSocket(wsUrl);
-
-    socket.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data) as {
-          type: string;
-          conversationId: number;
-          message: ChatMessage;
-        };
-        if (data.type === 'chat:message') {
-          loadConversations().catch(() => {});
-          if (data.conversationId === activeId) {
+    const timer = setInterval(() => {
+      if (document.hidden) return;
+      loadConversations().catch(() => {});
+      if (activeId) {
+        apiRequest<{ messages: ChatMessage[] }>(`/api/chats/${activeId}/messages`)
+          .then((res) => {
             setMessages((prev) => {
-              if (prev.some((m) => m.id === data.message.id)) return prev;
-              return [...prev, data.message];
+              const lastPrev = prev[prev.length - 1]?.id;
+              const lastNext = res.messages[res.messages.length - 1]?.id;
+              return prev.length === res.messages.length && lastPrev === lastNext ? prev : res.messages;
             });
-          }
-        }
-      } catch {
-        // Ignore malformed packets
+          })
+          .catch(() => {});
       }
-    };
-
-    return () => {
-      socket.close();
-    };
+    }, 4000);
+    return () => clearInterval(timer);
   }, [activeId]);
 
   async function handleSend(e: React.FormEvent) {

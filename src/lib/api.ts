@@ -44,14 +44,19 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   return data as T;
 }
 
+// One file per request: hosted functions accept bodies of a few MB at most
 export async function uploadImages(files: FileList | File[]): Promise<string[]> {
-  const formData = new FormData();
-  Array.from(files).slice(0, 6).forEach((f) => formData.append('images', f));
-  const data = await apiRequest<{ urls: string[] }>('/api/upload', {
-    method: 'POST',
-    body: formData,
-  });
-  return data.urls;
+  const urls: string[] = [];
+  for (const file of Array.from(files).slice(0, 6)) {
+    const formData = new FormData();
+    formData.append('images', file);
+    const data = await apiRequest<{ urls: string[] }>('/api/upload', {
+      method: 'POST',
+      body: formData,
+    });
+    urls.push(...data.urls);
+  }
+  return urls;
 }
 
 export async function uploadVideo(file: File): Promise<string> {

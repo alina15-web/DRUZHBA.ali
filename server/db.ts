@@ -1,19 +1,132 @@
-import Database from 'better-sqlite3';
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
+import { getDatabase, type DatabaseConnection } from '@netlify/database';
 import { CATEGORIES, TARIFFS } from '../src/shared/constants.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(DATA_DIR)) {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
+/**
+ * Thin async layer over Netlify Database (Postgres) that keeps the
+ * better-sqlite3 style used across the server: db.prepare(sql).get/all/run.
+ * SQL is written with `?` placeholders and translated to `$1..$n`.
+ */
+
+type Row = Record<string, unknown>;
+interface QueryResult {
+  rows: Row[];
+  rowCount: number;
+}
+export interface RunResult {
+  lastInsertRowid: number;
+  changes: number;
 }
 
-const DB_PATH = path.join(DATA_DIR, 'druzhba.db');
-export const db = new Database(DB_PATH);
+let conn: DatabaseConnection | null = null;
+function connection(): DatabaseConnection {
+  if (!conn) conn = getDatabase();
+  return conn;
+}
 
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+// Postgres type ids that drivers return as strings but the app expects as numbers.
+const NUMERIC_TYPE_IDS = new Set([20, 1700]); // int8, numeric
+
+function normalize(result: { rows: Row[]; fields?: Array<{ name: string; dataTypeID: number }>; rowCount?: number | null }): QueryResult {
+  const numericCols = (result.fields || []).filter((f) => NUMERIC_TYPE_IDS.has(f.dataTypeID)).map((f) => f.name);
+  if (numericCols.length) {
+    for (const row of result.rows) {
+      for (const col of numericCols) {
+        if (row[col] !== null && row[col] !== undefined) row[col] = Number(row[col]);
+      }
+    }
+  }
+  return { rows: result.rows, rowCount: Number(result.rowCount ?? result.rows.length) };
+}
+
+const NOW_ISO_SQL = `to_char(now() at time zone 'utc', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
+
+/** Translate the SQLite dialect used in this codebase into Postgres. */
+export function translateSql(sql: string): string {
+  let idx = 0;
+  return sql
+    .replace(/datetime\('now'\)/g, NOW_ISO_SQL)
+    .replace(/\bLIKE\b/g, 'ILIKE')
+    .replace(/\?/g, () => `$${++idx}`);
+}
+
+// Tables whose primary key is a serial `id` (INSERT returns it as lastInsertRowid)
+const SERIAL_ID_TABLES = new Set([
+  'users',
+  'shops',
+  'listings',
+  'conversations',
+  'messages',
+  'ad_banners',
+  'payments',
+  'reports',
+  'notifications',
+]);
+
+function withReturningId(sql: string): string {
+  const m = /^\s*INSERT\s+INTO\s+(\w+)/i.exec(sql);
+  if (!m || !SERIAL_ID_TABLES.has(m[1].toLowerCase()) || /\bRETURNING\b/i.test(sql)) return sql;
+  return `${sql.trimEnd().replace(/;$/, '')} RETURNING id`;
+}
+
+async function rawQuery(text: string, params: unknown[]): Promise<QueryResult> {
+  const c = connection();
+  if (c.driver === 'serverless') {
+    const res = (await c.httpClient.query(text, params as never[], { fullResults: true })) as unknown as {
+      rows: Row[];
+      fields: Array<{ name: string; dataTypeID: number }>;
+      rowCount: number;
+    };
+    return normalize(res);
+  }
+  const res = await c.pool.query(text, params as never[]);
+  return normalize(res as never);
+}
+
+function makeStatement(sql: string, exec: (text: string, params: unknown[]) => Promise<QueryResult>) {
+  return {
+    async get<T = Row>(...params: unknown[]): Promise<T | undefined> {
+      const res = await exec(translateSql(sql), params);
+      return res.rows[0] as T | undefined;
+    },
+    async all<T = Row>(...params: unknown[]): Promise<T[]> {
+      const res = await exec(translateSql(sql), params);
+      return res.rows as T[];
+    },
+    async run(...params: unknown[]): Promise<RunResult> {
+      const res = await exec(translateSql(withReturningId(sql)), params);
+      const id = res.rows[0]?.id;
+      return { lastInsertRowid: id === undefined ? 0 : Number(id), changes: res.rowCount };
+    },
+  };
+}
+
+/** Run several write statements atomically. */
+async function runTransaction(statements: Array<[string, unknown[]]>): Promise<void> {
+  const c = connection();
+  const prepared = statements.map(([sql, params]) => [translateSql(sql), params] as const);
+  if (c.driver === 'serverless') {
+    const http = c.httpClient;
+    await http.transaction(prepared.map(([text, params]) => http.query(text, params as never[])));
+    return;
+  }
+  const client = await c.pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const [text, params] of prepared) await client.query(text, params as never[]);
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export const db = {
+  prepare: (sql: string) => makeStatement(sql, rawQuery),
+  transaction: runTransaction,
+};
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -31,299 +144,90 @@ export function verifyPassword(password: string, storedHash: string): boolean {
   return crypto.timingSafeEqual(derived, expectedBuf);
 }
 
-function ensureColumn(table: string, column: string, definition: string): void {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
-  if (!cols.some((c) => c.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+/**
+ * Schema lives in netlify/database/migrations (applied by Netlify on deploy).
+ * This only seeds reference data and demo content, once per cold start.
+ */
+let initPromise: Promise<void> | null = null;
+export function initDatabase(): Promise<void> {
+  if (!initPromise) {
+    initPromise = seedDatabase().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
   }
+  return initPromise;
 }
 
-export function initDatabase(): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL UNIQUE,
-      phone TEXT NOT NULL DEFAULT '',
-      whatsapp TEXT NOT NULL DEFAULT '',
-      password_hash TEXT NOT NULL,
-      role TEXT NOT NULL DEFAULT 'user',
-      avatar_url TEXT NOT NULL DEFAULT '',
-      region TEXT NOT NULL DEFAULT 'bishkek',
-      is_banned INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS categories (
-      id TEXT PRIMARY KEY,
-      ru TEXT NOT NULL,
-      ky TEXT NOT NULL,
-      icon TEXT NOT NULL DEFAULT 'Tag',
-      sort_order INTEGER NOT NULL DEFAULT 0,
-      is_active INTEGER NOT NULL DEFAULT 1
-    );
-
-    CREATE TABLE IF NOT EXISTS tariffs (
-      id TEXT PRIMARY KEY,
-      target_type TEXT NOT NULL,
-      days INTEGER NOT NULL DEFAULT 7,
-      price_kgs INTEGER NOT NULL DEFAULT 0,
-      ru_title TEXT NOT NULL,
-      ky_title TEXT NOT NULL,
-      ru_desc TEXT NOT NULL DEFAULT '',
-      ky_desc TEXT NOT NULL DEFAULT '',
-      is_active INTEGER NOT NULL DEFAULT 1,
-      sort_order INTEGER NOT NULL DEFAULT 0
-    );
-
-    CREATE TABLE IF NOT EXISTS shops (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      slug TEXT NOT NULL UNIQUE,
-      name TEXT NOT NULL,
-      description TEXT NOT NULL DEFAULT '',
-      category TEXT NOT NULL DEFAULT 'services',
-      region TEXT NOT NULL DEFAULT 'bishkek',
-      phone TEXT NOT NULL DEFAULT '',
-      whatsapp TEXT NOT NULL DEFAULT '',
-      logo_url TEXT NOT NULL DEFAULT '',
-      banner_url TEXT NOT NULL DEFAULT '',
-      is_verified INTEGER NOT NULL DEFAULT 0,
-      pro_until TEXT,
-      views INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS listings (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      shop_id INTEGER REFERENCES shops(id) ON DELETE SET NULL,
-      title TEXT NOT NULL,
-      description TEXT NOT NULL,
-      price REAL NOT NULL DEFAULT 0,
-      currency TEXT NOT NULL DEFAULT 'KGS',
-      category TEXT NOT NULL,
-      region TEXT NOT NULL,
-      images_json TEXT NOT NULL DEFAULT '[]',
-      video_url TEXT NOT NULL DEFAULT '',
-      phone TEXT NOT NULL DEFAULT '',
-      whatsapp TEXT NOT NULL DEFAULT '',
-      instagram_url TEXT NOT NULL DEFAULT '',
-      website_url TEXT NOT NULL DEFAULT '',
-      duration_days INTEGER NOT NULL DEFAULT 30,
-      expires_at TEXT,
-      moderation_note TEXT NOT NULL DEFAULT '',
-      is_vip INTEGER NOT NULL DEFAULT 0,
-      vip_until TEXT,
-      is_promoted INTEGER NOT NULL DEFAULT 0,
-      promoted_until TEXT,
-      is_highlighted INTEGER NOT NULL DEFAULT 0,
-      highlighted_until TEXT,
-      is_home_featured INTEGER NOT NULL DEFAULT 0,
-      home_featured_until TEXT,
-      status TEXT NOT NULL DEFAULT 'active',
-      views INTEGER NOT NULL DEFAULT 0,
-      clicks INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS favorites (
-      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      PRIMARY KEY (user_id, listing_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS conversations (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
-      buyer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      seller_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-      UNIQUE (listing_id, buyer_id)
-    );
-
-    CREATE TABLE IF NOT EXISTS messages (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-      sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      body TEXT NOT NULL,
-      is_read INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS ad_banners (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-      company_name TEXT NOT NULL,
-      title TEXT NOT NULL,
-      subtitle TEXT NOT NULL DEFAULT '',
-      image_url TEXT NOT NULL DEFAULT '',
-      target_url TEXT NOT NULL DEFAULT '',
-      placement TEXT NOT NULL DEFAULT 'catalog_ribbon',
-      region TEXT NOT NULL DEFAULT 'all',
-      is_active INTEGER NOT NULL DEFAULT 1,
-      status TEXT NOT NULL DEFAULT 'active',
-      duration_days INTEGER NOT NULL DEFAULT 30,
-      moderation_note TEXT NOT NULL DEFAULT '',
-      paid_until TEXT,
-      clicks INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS payments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      target_type TEXT NOT NULL,
-      target_id INTEGER NOT NULL,
-      plan_id TEXT NOT NULL,
-      tariff_title TEXT NOT NULL DEFAULT '',
-      target_title TEXT NOT NULL DEFAULT '',
-      amount_kgs INTEGER NOT NULL,
-      duration_days INTEGER NOT NULL DEFAULT 7,
-      payment_method TEXT NOT NULL,
-      provider_session_id TEXT NOT NULL DEFAULT '',
-      provider_tx_id TEXT NOT NULL DEFAULT '',
-      receipt_number TEXT NOT NULL DEFAULT '',
-      verification_source TEXT NOT NULL DEFAULT '',
-      qr_payload TEXT NOT NULL DEFAULT '',
-      status TEXT NOT NULL DEFAULT 'pending',
-      paid_at TEXT,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS reports (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      listing_id INTEGER NOT NULL REFERENCES listings(id) ON DELETE CASCADE,
-      reporter_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
-      reason TEXT NOT NULL,
-      details TEXT NOT NULL DEFAULT '',
-      status TEXT NOT NULL DEFAULT 'open',
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS notifications (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      title TEXT NOT NULL,
-      body TEXT NOT NULL,
-      link_type TEXT NOT NULL DEFAULT 'home',
-      link_id INTEGER,
-      is_read INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE TABLE IF NOT EXISTS app_settings (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL,
-      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_listings_category ON listings(category);
-    CREATE INDEX IF NOT EXISTS idx_listings_region ON listings(region);
-    CREATE INDEX IF NOT EXISTS idx_listings_status ON listings(status);
-    CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id);
-    CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id);
-  `);
-
-  // Idempotent upgrades for pre-existing database files
-  ensureColumn('listings', 'video_url', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('listings', 'instagram_url', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('listings', 'website_url', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('listings', 'duration_days', 'INTEGER NOT NULL DEFAULT 30');
-  ensureColumn('listings', 'expires_at', 'TEXT');
-  ensureColumn('listings', 'moderation_note', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('listings', 'is_highlighted', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('listings', 'highlighted_until', 'TEXT');
-  ensureColumn('listings', 'is_home_featured', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumn('listings', 'home_featured_until', 'TEXT');
-  ensureColumn('listings', 'clicks', 'INTEGER NOT NULL DEFAULT 0');
-
-  ensureColumn('shops', 'pro_until', 'TEXT');
-  ensureColumn('shops', 'views', 'INTEGER NOT NULL DEFAULT 0');
-
-  ensureColumn('ad_banners', 'status', "TEXT NOT NULL DEFAULT 'active'");
-  ensureColumn('ad_banners', 'duration_days', 'INTEGER NOT NULL DEFAULT 30');
-  ensureColumn('ad_banners', 'moderation_note', "TEXT NOT NULL DEFAULT ''");
-
-  ensureColumn('payments', 'tariff_title', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('payments', 'target_title', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('payments', 'duration_days', 'INTEGER NOT NULL DEFAULT 7');
-  ensureColumn('payments', 'provider_tx_id', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('payments', 'receipt_number', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('payments', 'verification_source', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('payments', 'qr_payload', "TEXT NOT NULL DEFAULT ''");
-  ensureColumn('payments', 'paid_at', 'TEXT');
-
-  // Seed categories if empty
-  const catCount = db.prepare('SELECT COUNT(*) as cnt FROM categories').get() as { cnt: number };
-  if (catCount.cnt === 0) {
-    const insCat = db.prepare(
-      'INSERT INTO categories (id, ru, ky, icon, sort_order, is_active) VALUES (?, ?, ?, ?, ?, 1)'
-    );
-    CATEGORIES.forEach((c, idx) => insCat.run(c.id, c.ru, c.ky, c.icon, idx + 1));
+async function seedDatabase(): Promise<void> {
+  const catCount = await db.prepare('SELECT COUNT(*) as cnt FROM categories').get<{ cnt: number }>();
+  if (!catCount || catCount.cnt === 0) {
+    const values = CATEGORIES.map(() => '(?, ?, ?, ?, ?, 1)').join(', ');
+    const params = CATEGORIES.flatMap((c, idx) => [c.id, c.ru, c.ky, c.icon, idx + 1]);
+    await db
+      .prepare(`INSERT INTO categories (id, ru, ky, icon, sort_order, is_active) VALUES ${values} ON CONFLICT (id) DO NOTHING`)
+      .run(...params);
   }
 
   // Seed / sync default tariffs idempotently
-  const insTariff = db.prepare(`
-    INSERT OR IGNORE INTO tariffs
-      (id, target_type, days, price_kgs, ru_title, ky_title, ru_desc, ky_desc, is_active, sort_order)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-  `);
-  TARIFFS.forEach((tf, idx) => {
-    insTariff.run(
-      tf.id,
-      tf.targetType,
-      tf.days,
-      tf.priceKgs,
-      tf.ruTitle,
-      tf.kyTitle,
-      tf.ruDesc,
-      tf.kyDesc,
-      tf.sortOrder ?? idx + 1
-    );
-  });
+  const tariffValues = TARIFFS.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, 1, ?)').join(', ');
+  const tariffParams = TARIFFS.flatMap((tf, idx) => [
+    tf.id,
+    tf.targetType,
+    tf.days,
+    tf.priceKgs,
+    tf.ruTitle,
+    tf.kyTitle,
+    tf.ruDesc,
+    tf.kyDesc,
+    tf.sortOrder ?? idx + 1,
+  ]);
+  await db
+    .prepare(
+      `INSERT INTO tariffs (id, target_type, days, price_kgs, ru_title, ky_title, ru_desc, ky_desc, is_active, sort_order)
+       VALUES ${tariffValues} ON CONFLICT (id) DO NOTHING`
+    )
+    .run(...tariffParams);
 
-  const userCountRow = db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number };
-  if (userCountRow.cnt === 0) {
-    seedInitialMarketplace();
-  } else {
-    db.prepare(
-      'UPDATE listings SET is_home_featured = 1, is_highlighted = 1 WHERE id IN (1, 2) AND is_home_featured = 0'
-    ).run();
+  const userCountRow = await db.prepare('SELECT COUNT(*) as cnt FROM users').get<{ cnt: number }>();
+  if (!userCountRow || userCountRow.cnt === 0) {
+    // Guard against two cold-started instances seeding at the same time
+    const claim = await db
+      .prepare("INSERT INTO app_settings (key, value) VALUES ('demo_seeded', '1') ON CONFLICT (key) DO NOTHING")
+      .run();
+    if (claim.changes > 0) await seedInitialMarketplace();
   }
 }
 
-export function createNotification(
+export async function createNotification(
   userId: number,
   title: string,
   body: string,
   linkType = 'home',
   linkId: number | null = null
-): void {
+): Promise<void> {
   try {
-    db.prepare(
-      'INSERT INTO notifications (user_id, title, body, link_type, link_id) VALUES (?, ?, ?, ?, ?)'
-    ).run(userId, title, body, linkType, linkId);
+    await db
+      .prepare('INSERT INTO notifications (user_id, title, body, link_type, link_id) VALUES (?, ?, ?, ?, ?)')
+      .run(userId, title, body, linkType, linkId);
   } catch {
     // Non-fatal notification insert
   }
 }
 
-function seedInitialMarketplace(): void {
-  const demoPass = hashPassword(crypto.randomBytes(24).toString('hex'));
+async function seedInitialMarketplace(): Promise<void> {
+  // Demo accounts get a hash that can never match, so nobody can sign in as them
+  const demoPass = '!demo-account';
 
   const insertUser = db.prepare(`
     INSERT INTO users (name, email, phone, whatsapp, password_hash, role, region)
     VALUES (?, ?, ?, ?, ?, 'user', ?)
   `);
 
-  const u1 = insertUser.run('Азамат Токтогулов', 'azamat@druzhba.kg', '+996555120400', '996555120400', demoPass, 'bishkek').lastInsertRowid as number;
-  const u2 = insertUser.run('Элитный Дом Бишкек', 'elitdom@druzhba.kg', '+996700880900', '996700880900', demoPass, 'bishkek').lastInsertRowid as number;
-  const u3 = insertUser.run('Бекболот Кочкорбаев', 'bekbolot@druzhba.kg', '+996772345600', '996772345600', demoPass, 'naryn').lastInsertRowid as number;
-  const u4 = insertUser.run('Tumar Digital Group', 'tumar@druzhba.kg', '+996500450111', '996500450111', demoPass, 'osh_city').lastInsertRowid as number;
+  const u1 = (await insertUser.run('Азамат Токтогулов', 'azamat@druzhba.kg', '+996555120400', '996555120400', demoPass, 'bishkek')).lastInsertRowid;
+  const u2 = (await insertUser.run('Элитный Дом Бишкек', 'elitdom@druzhba.kg', '+996700880900', '996700880900', demoPass, 'bishkek')).lastInsertRowid;
+  const u3 = (await insertUser.run('Бекболот Кочкорбаев', 'bekbolot@druzhba.kg', '+996772345600', '996772345600', demoPass, 'naryn')).lastInsertRowid;
+  const u4 = (await insertUser.run('Tumar Digital Group', 'tumar@druzhba.kg', '+996500450111', '996500450111', demoPass, 'osh_city')).lastInsertRowid;
 
   const future30 = new Date(Date.now() + 30 * 86400_000).toISOString();
   const future14 = new Date(Date.now() + 14 * 86400_000).toISOString();
@@ -334,47 +238,53 @@ function seedInitialMarketplace(): void {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
   `);
 
-  const s1 = insertShop.run(
-    u1,
-    'ala-too-motors',
-    'Ala-Too Motors',
-    'Официальный шоурум внедорожников и премиальных кроссоверов в Бишкеке. Трейд-ин, подбор и автолизинг.',
-    'cars',
-    'bishkek',
-    '+996555120400',
-    '996555120400',
-    '/src/assets/images/listing_car_lexus_1796377807514.jpg',
-    future30,
-    840
-  ).lastInsertRowid as number;
+  const s1 = (
+    await insertShop.run(
+      u1,
+      'ala-too-motors',
+      'Ala-Too Motors',
+      'Официальный шоурум внедорожников и премиальных кроссоверов в Бишкеке. Трейд-ин, подбор и автолизинг.',
+      'cars',
+      'bishkek',
+      '+996555120400',
+      '996555120400',
+      '/src/assets/images/listing_car_lexus_1796377807514.jpg',
+      future30,
+      840
+    )
+  ).lastInsertRowid;
 
-  const s2 = insertShop.run(
-    u2,
-    'ordo-residence',
-    'Ordo Residence Development',
-    'Премиальная недвижимость и коммерческие площади класса A в Бишкеке и Оше напрямую от застройщика.',
-    'real_estate',
-    'bishkek',
-    '+996700880900',
-    '996700880900',
-    '/src/assets/images/listing_apartment_bishkek_1796377807837.jpg',
-    future30,
-    1120
-  ).lastInsertRowid as number;
+  const s2 = (
+    await insertShop.run(
+      u2,
+      'ordo-residence',
+      'Ordo Residence Development',
+      'Премиальная недвижимость и коммерческие площади класса A в Бишкеке и Оше напрямую от застройщика.',
+      'real_estate',
+      'bishkek',
+      '+996700880900',
+      '996700880900',
+      '/src/assets/images/listing_apartment_bishkek_1796377807837.jpg',
+      future30,
+      1120
+    )
+  ).lastInsertRowid;
 
-  const s3 = insertShop.run(
-    u4,
-    'tumar-digital',
-    'Tumar Digital Studio',
-    'Техника Apple, корпоративное оснащение офисов и рекламный продакшн с доставкой по всему Кыргызстану.',
-    'electronics',
-    'osh_city',
-    '+996500450111',
-    '996500450111',
-    '/src/assets/images/listing_electronics_macbook_1796377807294.jpg',
-    future30,
-    690
-  ).lastInsertRowid as number;
+  const s3 = (
+    await insertShop.run(
+      u4,
+      'tumar-digital',
+      'Tumar Digital Studio',
+      'Техника Apple, корпоративное оснащение офисов и рекламный продакшн с доставкой по всему Кыргызстану.',
+      'electronics',
+      'osh_city',
+      '+996500450111',
+      '996500450111',
+      '/src/assets/images/listing_electronics_macbook_1796377807294.jpg',
+      future30,
+      690
+    )
+  ).lastInsertRowid;
 
   const insertListing = db.prepare(`
     INSERT INTO listings (
@@ -385,7 +295,7 @@ function seedInitialMarketplace(): void {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 30, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
   `);
 
-  insertListing.run(
+  await insertListing.run(
     u1,
     s1,
     'Genesis GV80 3.5T AWD 2023 · Белый перламутр',
@@ -412,7 +322,7 @@ function seedInitialMarketplace(): void {
     64
   );
 
-  insertListing.run(
+  await insertListing.run(
     u2,
     s2,
     'Пентхаус 148 м² с панорамным видом на Ала-Тоо · Южная магистраль',
@@ -439,7 +349,7 @@ function seedInitialMarketplace(): void {
     51
   );
 
-  insertListing.run(
+  await insertListing.run(
     u3,
     null,
     'Племенные кыргызские скакуны (2 головы, 4 года)',
@@ -466,7 +376,7 @@ function seedInitialMarketplace(): void {
     39
   );
 
-  insertListing.run(
+  await insertListing.run(
     u4,
     s3,
     'MacBook Pro 16 M3 Pro + iPhone 16 Pro Max · Корпоративные поставки',
@@ -493,7 +403,7 @@ function seedInitialMarketplace(): void {
     28
   );
 
-  insertListing.run(
+  await insertListing.run(
     u2,
     s2,
     'Коммерческое помещение 210 м² в деловом центре · Чүй / Советская',
@@ -520,7 +430,7 @@ function seedInitialMarketplace(): void {
     19
   );
 
-  insertListing.run(
+  await insertListing.run(
     u3,
     null,
     'Мёд высокогорный эспарцетовый (бренд «Ала-Тоо Бал», опт и розница)',
@@ -547,16 +457,18 @@ function seedInitialMarketplace(): void {
     14
   );
 
-  db.prepare(`
-    INSERT INTO ad_banners (user_id, company_name, title, subtitle, image_url, target_url, placement, region, is_active, status, duration_days, paid_until)
-    VALUES (?, ?, ?, ?, ?, ?, 'hero_partner', 'all', 1, 'active', 30, ?)
-  `).run(
-    u2,
-    'Al-Farabi Business Plaza',
-    'Флагманские офисы и коммерческие пространства класса A в центре Бишкека',
-    'Прямая аренда и продажа от застройщика. Рассрочка 0% и подземный паркинг.',
-    '/src/assets/images/promo_banner_business_1796377808018.jpg',
-    '#shops',
-    future30
-  );
+  await db
+    .prepare(
+      `INSERT INTO ad_banners (user_id, company_name, title, subtitle, image_url, target_url, placement, region, is_active, status, duration_days, paid_until)
+       VALUES (?, ?, ?, ?, ?, ?, 'hero_partner', 'all', 1, 'active', 30, ?)`
+    )
+    .run(
+      u2,
+      'Al-Farabi Business Plaza',
+      'Флагманские офисы и коммерческие пространства класса A в центре Бишкека',
+      'Прямая аренда и продажа от застройщика. Рассрочка 0% и подземный паркинг.',
+      '/src/assets/images/promo_banner_business_1796377808018.jpg',
+      '#shops',
+      future30
+    );
 }

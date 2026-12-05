@@ -1,0 +1,18 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[functions]
+  node_bundler = "esbuild"
+
+[dev]
+  command = "npx vite"
+  targetPort = 5173
+  port = 8888
+  framework = "#custom"
+
+# Single-page app: every non-file route serves index.html
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
