@@ -10,3 +10,4 @@ coverage/
 # Local Netlify folder
 .netlify
 dev-dist/
+data/
