@@ -10,6 +10,8 @@ export interface User {
   avatar_url: string;
   region: string;
   is_banned: number;
+  /** 1 for visitors who posted without registering (no email/password) */
+  is_guest?: number;
   created_at?: string;
 }
 

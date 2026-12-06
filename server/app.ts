@@ -214,6 +214,20 @@ interface AuthedUser {
   avatar_url: string;
   region: string;
   is_banned: number;
+  is_guest: number;
+}
+
+// --- Guest posting limits (anti-spam) ---
+const GUEST_PROFILES_PER_IP_PER_HOUR = 5;
+const GUEST_LISTINGS_PER_DAY = 5;
+const GUEST_SESSION_TTL_SECONDS = 60 * 60 * 24 * 365;
+
+function hashIp(ip: string): string {
+  return crypto.createHmac('sha256', SESSION_SECRET).update(`ip:${ip}`).digest('hex').slice(0, 32);
+}
+
+function isoHoursAgo(hours: number): string {
+  return new Date(Date.now() - hours * 3600_000).toISOString();
 }
 
 interface AuthedRequest extends Request {
@@ -240,7 +254,7 @@ async function resolveAuth(req: AuthedRequest, _res: Response, next: NextFunctio
   const payload = verifyToken(userToken);
   if (payload && payload.uid > 0) {
     const row = await db
-      .prepare('SELECT id, name, email, phone, whatsapp, role, avatar_url, region, is_banned FROM users WHERE id = ?')
+      .prepare('SELECT id, name, email, phone, whatsapp, role, avatar_url, region, is_banned, is_guest FROM users WHERE id = ?')
       .get(payload.uid) as AuthedUser | undefined;
     if (row && !row.is_banned) {
       req.user = row;
@@ -717,7 +731,7 @@ export function createApp(): express.Express {
       .run(name, email, phone, whatsapp, passwordHash, region);
 
     const user = await db
-      .prepare('SELECT id, name, email, phone, whatsapp, role, avatar_url, region, is_banned FROM users WHERE id = ?')
+      .prepare('SELECT id, name, email, phone, whatsapp, role, avatar_url, region, is_banned, is_guest FROM users WHERE id = ?')
       .get(info.lastInsertRowid) as AuthedUser;
 
     await createNotification(
@@ -738,7 +752,7 @@ export function createApp(): express.Express {
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
     const row = await db
-      .prepare('SELECT id, name, email, phone, whatsapp, password_hash, role, avatar_url, region, is_banned FROM users WHERE email = ?')
+      .prepare('SELECT id, name, email, phone, whatsapp, password_hash, role, avatar_url, region, is_banned, is_guest FROM users WHERE email = ?')
       .get(email) as (AuthedUser & { password_hash: string }) | undefined;
 
     if (!row || !verifyPassword(password, row.password_hash)) {
@@ -754,6 +768,51 @@ export function createApp(): express.Express {
     const token = signToken({ uid: user.id, role: user.role });
     setSessionCookie(res, 'druzhba_session', token, 60 * 60 * 24 * 7);
     res.json({ user, token });
+  });
+
+  // Guest profile: lets a visitor post ads with only a name and phone number.
+  // The profile lives in a long-lived session cookie in their browser, so they can
+  // later edit or delete their own ads. No email or password is involved.
+  app.post('/api/auth/guest', async (req: AuthedRequest, res: Response) => {
+    // Only the site's own scripts can send this header (blocks cross-site form posts)
+    if (req.headers['x-requested-with'] !== 'XMLHttpRequest') {
+      res.status(403).json({ error: 'Запрос отклонён' });
+      return;
+    }
+    if (req.user) {
+      res.json({ user: req.user });
+      return;
+    }
+
+    const name = cleanText(req.body?.name, 80) || 'Гость';
+    const phone = cleanText(req.body?.phone, 32);
+    const whatsapp = cleanText(req.body?.whatsapp, 32) || phone.replace(/\D/g, '');
+    const region = VALID_REGION_IDS.has(req.body?.region) ? String(req.body.region) : 'bishkek';
+
+    const ipHash = hashIp(req.ip || 'unknown');
+    const recent = await db
+      .prepare('SELECT COUNT(*) as cnt FROM users WHERE signup_ip_hash = ? AND created_at > ?')
+      .get<{ cnt: number }>(ipHash, isoHoursAgo(1));
+    if ((recent?.cnt || 0) >= GUEST_PROFILES_PER_IP_PER_HOUR) {
+      res.status(429).json({ error: 'Слишком много новых объявлений с этого устройства. Попробуйте через час.' });
+      return;
+    }
+
+    const guestEmail = `guest-${crypto.randomBytes(9).toString('hex')}@guest.druzhba`;
+    const info = await db
+      .prepare(
+        `INSERT INTO users (name, email, phone, whatsapp, password_hash, role, region, is_guest, signup_ip_hash)
+         VALUES (?, ?, ?, ?, '!guest', 'user', ?, 1, ?)`
+      )
+      .run(name, guestEmail, phone, whatsapp, region, ipHash);
+
+    const user = await db
+      .prepare('SELECT id, name, email, phone, whatsapp, role, avatar_url, region, is_banned, is_guest FROM users WHERE id = ?')
+      .get(info.lastInsertRowid) as AuthedUser;
+
+    const token = signToken({ uid: user.id, role: 'user' }, GUEST_SESSION_TTL_SECONDS);
+    setSessionCookie(res, 'druzhba_session', token, GUEST_SESSION_TTL_SECONDS);
+    res.status(201).json({ user, token });
   });
 
   app.post('/api/auth/logout', async (_req, res) => {
@@ -790,7 +849,7 @@ export function createApp(): express.Express {
     ).run(name, phone, whatsapp, region, avatarUrl, req.user!.id);
 
     const updated = await db
-      .prepare('SELECT id, name, email, phone, whatsapp, role, avatar_url, region, is_banned FROM users WHERE id = ?')
+      .prepare('SELECT id, name, email, phone, whatsapp, role, avatar_url, region, is_banned, is_guest FROM users WHERE id = ?')
       .get(req.user!.id) as AuthedUser;
     res.json({ user: updated });
   });
@@ -1012,6 +1071,29 @@ export function createApp(): express.Express {
     if (!ig.ok || !site.ok) {
       res.status(400).json({ error: 'Укажите корректную ссылку на Instagram или сайт (https://...)' });
       return;
+    }
+
+    // Guests give their contact name with the ad; it becomes their public seller name
+    if (req.user!.is_guest) {
+      const sellerName = cleanText(req.body?.seller_name, 80);
+      if (sellerName.length < 2) {
+        res.status(400).json({ error: 'Укажите ваше имя (минимум 2 символа)' });
+        return;
+      }
+      if (phone.replace(/\D/g, '').length < 6) {
+        res.status(400).json({ error: 'Укажите номер телефона, чтобы покупатели могли с вами связаться' });
+        return;
+      }
+      const todayCount = await db
+        .prepare('SELECT COUNT(*) as cnt FROM listings WHERE user_id = ? AND created_at > ?')
+        .get<{ cnt: number }>(req.user!.id, isoHoursAgo(24));
+      if ((todayCount?.cnt || 0) >= GUEST_LISTINGS_PER_DAY) {
+        res.status(429).json({ error: `Без регистрации можно разместить до ${GUEST_LISTINGS_PER_DAY} объявлений в сутки.` });
+        return;
+      }
+      await db
+        .prepare('UPDATE users SET name = ?, phone = ?, whatsapp = ? WHERE id = ?')
+        .run(sellerName, phone, whatsapp, req.user!.id);
     }
 
     const tariff = (await getTariffsFromDb(true)).find((t) => t.id === planId && t.targetType.startsWith('listing_'));

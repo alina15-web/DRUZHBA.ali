@@ -25,8 +25,19 @@ function startApp(): Promise<string> {
   return baseUrlPromise;
 }
 
-// Headers fetch() manages itself
-const SKIP_REQUEST_HEADERS = new Set(['host', 'connection', 'content-length', 'transfer-encoding', 'keep-alive']);
+// Headers fetch() manages itself, plus hop-by-hop headers it refuses outright (e.g. `expect: 100-continue`)
+const SKIP_REQUEST_HEADERS = new Set([
+  'host',
+  'connection',
+  'content-length',
+  'transfer-encoding',
+  'keep-alive',
+  'expect',
+  'upgrade',
+  'proxy-connection',
+  'te',
+  'trailer',
+]);
 
 export default async (req: Request, context: Context): Promise<Response> => {
   const baseUrl = await startApp();

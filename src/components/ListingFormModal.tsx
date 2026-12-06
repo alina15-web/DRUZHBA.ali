@@ -1,17 +1,20 @@
 import React, { useEffect, useState } from 'react';
-import { X, Upload, Trash2, Video, Globe, Instagram, Calendar } from 'lucide-react';
+import { X, Upload, Trash2, Video, Globe, Instagram, Calendar, User as UserIcon } from 'lucide-react';
 import { CATEGORIES, REGIONS, TARIFFS, type CategoryDef, type Lang, type TariffDef } from '../shared/constants';
 import type { Listing, Shop, User } from '../types';
-import { apiRequest, uploadImages, uploadVideo } from '../lib/api';
+import { apiRequest, createGuestSession, uploadImages, uploadVideo } from '../lib/api';
 import { t } from '../i18n/translations';
 
 interface ListingFormModalProps {
   lang: Lang;
-  user: User;
+  /** null when the visitor is not signed in: the form then posts as a guest */
+  user: User | null;
   shops: Shop[];
   categories?: CategoryDef[];
   initialListing: Listing | null;
   onClose: () => void;
+  /** Called once a guest profile has been created for this visitor */
+  onGuestSession?: (user: User) => void;
   onSaved: (
     listing: Listing,
     paymentPrompt?: { requiresPayment: boolean; selectedTariff: TariffDef | null }
@@ -25,6 +28,7 @@ export const ListingFormModal: React.FC<ListingFormModalProps> = ({
   categories,
   initialListing,
   onClose,
+  onGuestSession,
   onSaved,
 }) => {
   const catList = categories && categories.length > 0 ? categories : CATEGORIES;
@@ -35,12 +39,16 @@ export const ListingFormModal: React.FC<ListingFormModalProps> = ({
 
   const [title, setTitle] = useState(initialListing?.title || '');
   const [category, setCategory] = useState(initialListing?.category || catList[0]?.id || 'cars');
-  const [region, setRegion] = useState(initialListing?.region || user.region || 'bishkek');
+  const [region, setRegion] = useState(initialListing?.region || user?.region || 'bishkek');
   const [price, setPrice] = useState(initialListing ? String(initialListing.price) : '');
   const [currency, setCurrency] = useState<'KGS' | 'USD'>(initialListing?.currency || 'KGS');
   const [description, setDescription] = useState(initialListing?.description || '');
-  const [phone, setPhone] = useState(initialListing?.phone || user.phone || '');
-  const [whatsapp, setWhatsapp] = useState(initialListing?.whatsapp || user.whatsapp || '');
+  const [phone, setPhone] = useState(initialListing?.phone || user?.phone || '');
+  const [whatsapp, setWhatsapp] = useState(initialListing?.whatsapp || user?.whatsapp || '');
+  // Visitors without an account (or with a guest profile) just give their name and contacts
+  const isGuestMode = !user || Boolean(user.is_guest);
+  const [contactName, setContactName] = useState(user?.is_guest ? user.name : '');
+  const [sessionUser, setSessionUser] = useState<User | null>(user);
   const [instagramUrl, setInstagramUrl] = useState(initialListing?.instagram_url || '');
   const [websiteUrl, setWebsiteUrl] = useState(initialListing?.website_url || '');
   const [shopId, setShopId] = useState<string>(initialListing?.shop_id ? String(initialListing.shop_id) : '');
@@ -51,7 +59,16 @@ export const ListingFormModal: React.FC<ListingFormModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
-  const myShops = shops.filter((s) => s.owner_id === user.id);
+  const myShops = user ? shops.filter((s) => s.owner_id === user.id) : [];
+
+  /** Guests get a profile on their first upload or on submit, so uploads and posting work without signing in. */
+  async function ensureSession(): Promise<User> {
+    if (sessionUser) return sessionUser;
+    const created = await createGuestSession<User>({ name: contactName.trim(), phone: phone.trim(), whatsapp: whatsapp.trim(), region });
+    setSessionUser(created);
+    onGuestSession?.(created);
+    return created;
+  }
 
   useEffect(() => {
     apiRequest<{ tariffs: TariffDef[] }>('/api/v1/tariffs')
@@ -59,7 +76,11 @@ export const ListingFormModal: React.FC<ListingFormModalProps> = ({
         const eligible = res.tariffs.filter((tf) => tf.targetType.startsWith('listing_'));
         if (eligible.length > 0) {
           setTariffs(eligible);
-          if (!eligible.some((tf) => tf.id === selectedPlanId)) {
+          const freePlan = eligible.find((tf) => tf.priceKgs === 0);
+          if (isGuestMode && freePlan) {
+            // Guests publish instantly on the free plan
+            setSelectedPlanId(freePlan.id);
+          } else if (!eligible.some((tf) => tf.id === selectedPlanId)) {
             setSelectedPlanId(eligible[0].id);
           }
         }
@@ -74,6 +95,7 @@ export const ListingFormModal: React.FC<ListingFormModalProps> = ({
     setError('');
     setUploading(true);
     try {
+      await ensureSession();
       const uploaded = await uploadImages(e.target.files);
       setImages((prev) => [...prev, ...uploaded].slice(0, 6));
     } catch (err) {
@@ -89,6 +111,7 @@ export const ListingFormModal: React.FC<ListingFormModalProps> = ({
     setError('');
     setUploadingVideo(true);
     try {
+      await ensureSession();
       const url = await uploadVideo(e.target.files[0]);
       setVideoUrl(url);
     } catch (err) {
@@ -102,9 +125,21 @@ export const ListingFormModal: React.FC<ListingFormModalProps> = ({
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError('');
+    if (isGuestMode && !initialListing) {
+      if (contactName.trim().length < 2) {
+        setError('Укажите ваше имя');
+        return;
+      }
+      if (phone.replace(/\D/g, '').length < 6) {
+        setError('Укажите номер телефона, чтобы покупатели могли с вами связаться');
+        return;
+      }
+    }
     setSaving(true);
     try {
+      await ensureSession();
       const payload = {
+        seller_name: isGuestMode ? contactName.trim() : undefined,
         title,
         category,
         region,
@@ -168,6 +203,31 @@ export const ListingFormModal: React.FC<ListingFormModalProps> = ({
           {error && (
             <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-sm">
               {error}
+            </div>
+          )}
+
+          {isGuestMode && !initialListing && (
+            <div className="rounded-xl bg-amber-50 border border-amber-200 p-4 space-y-3">
+              <p className="text-sm text-[#0B1426]">
+                Регистрация не нужна: укажите имя и телефон — объявление опубликуется сразу и бесплатно.
+              </p>
+              <div>
+                <label className="block text-xs font-semibold text-slate-600 mb-1.5 flex items-center gap-1">
+                  <UserIcon className="w-3.5 h-3.5 text-[#B58E22]" />
+                  <span>Ваше имя</span>
+                </label>
+                <input
+                  type="text"
+                  required
+                  minLength={2}
+                  maxLength={80}
+                  value={contactName}
+                  onChange={(e) => setContactName(e.target.value)}
+                  placeholder="Например: Айбек"
+                  autoComplete="name"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-sm bg-white focus:outline-none focus:border-[#0B1426]"
+                />
+              </div>
             </div>
           )}
 
@@ -294,7 +354,9 @@ export const ListingFormModal: React.FC<ListingFormModalProps> = ({
                 {t(lang, 'phoneLabel')}
               </label>
               <input
-                type="text"
+                type="tel"
+                required={isGuestMode}
+                autoComplete="tel"
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
                 placeholder="+996 555 000 000"
@@ -346,7 +408,7 @@ export const ListingFormModal: React.FC<ListingFormModalProps> = ({
             </div>
           </div>
 
-          {!initialListing && (
+          {!initialListing && !isGuestMode && (
             <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-2.5">
               <label className="block text-xs font-bold text-[#0B1426] flex items-center gap-1.5">
                 <Calendar className="w-4 h-4 text-[#B58E22]" />

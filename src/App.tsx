@@ -267,11 +267,7 @@ export default function App() {
   }
 
   function openPostAdFlow() {
-    if (!currentUser) {
-      setPostAuthTarget('my_ads');
-      setAuthModalOpen(true);
-      return;
-    }
+    // No sign-in needed: visitors post with just their name and phone
     setEditingListing(null);
     setListingModalOpen(true);
   }
@@ -1213,10 +1209,11 @@ export default function App() {
         />
       )}
 
-      {listingModalOpen && currentUser && (
+      {listingModalOpen && (
         <ListingFormModal
           lang={lang}
           user={currentUser}
+          onGuestSession={(guest) => setCurrentUser(guest)}
           shops={shops}
           categories={categories}
           initialListing={editingListing}

@@ -98,8 +98,13 @@ export const AccountView: React.FC<AccountViewProps> = ({
         <div>
           <h1 className="font-display text-2xl sm:text-3xl font-bold">{user.name}</h1>
           <p className="text-sm text-slate-300 mt-1">
-            {user.email} · {getRegionLabel(user.region, lang)}
+            {user.is_guest ? user.phone : user.email} · {getRegionLabel(user.region, lang)}
           </p>
+          {Boolean(user.is_guest) && (
+            <p className="text-xs text-slate-400 mt-2 max-w-md">
+              Вы разместили рекламу без регистрации. Ваши объявления привязаны к этому браузеру.
+            </p>
+          )}
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
           <button

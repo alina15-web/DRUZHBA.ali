@@ -44,6 +44,16 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
   return data as T;
 }
 
+/** Creates (or returns the existing) guest profile so a visitor can post without registering. */
+export async function createGuestSession<U>(contact: { name: string; phone: string; whatsapp: string; region?: string }): Promise<U> {
+  const data = await apiRequest<{ user: U; token?: string }>('/api/v1/auth/guest', {
+    method: 'POST',
+    body: JSON.stringify(contact),
+  });
+  if (data.token) setMemoryToken(data.token);
+  return data.user;
+}
+
 // One file per request: hosted functions accept bodies of a few MB at most
 export async function uploadImages(files: FileList | File[]): Promise<string[]> {
   const urls: string[] = [];
