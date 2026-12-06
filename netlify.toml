@@ -11,6 +11,11 @@
   port = 8888
   framework = "#custom"
 
+[[headers]]
+  for = "/manifest.webmanifest"
+  [headers.values]
+    Content-Type = "application/manifest+json"
+
 # Single-page app: every non-file route serves index.html
 [[redirects]]
   from = "/*"
